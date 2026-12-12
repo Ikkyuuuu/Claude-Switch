@@ -111,6 +111,8 @@ const OPEN_ATTEMPTS = 5;
 const LAST_SWITCH_WINDOW_MS = 10 * 60_000;
 /** Where Claude keeps a login's tokens, in whatever folder it is given. */
 const CREDENTIALS_FILE = '.credentials.json';
+/** A saved login is lent to a usage check only while its access token works this much longer. See canLend. */
+const LEND_MIN_VALID_MS = 15 * 60_000;
 const STABLE_READ_ATTEMPTS = 4;
 
 export class SwitchEngine {
@@ -152,14 +154,12 @@ export class SwitchEngine {
   }
 
   /**
-   * detect(), plus saving refreshed tokens into the matching profile and updating statuses. folders: the
-   * login folders, when windows can have their own account; see repairMixedLogin().
+   * detect(), plus saving refreshed tokens into the matching profile and updating statuses. Never writes to
+   * ~/.claude: Claude there may be refreshing the login at any moment, and tokens read a moment earlier,
+   * written back, would be ones Anthropic has already retired, which signs Claude out.
    */
-  async refresh(folders?: LoginFolders): Promise<LiveState> {
-    let live = await this.detect();
-    if (live.kind === 'error' && live.message === MISMATCH_MESSAGE && folders && (await this.repairMixedLogin(folders))) {
-      live = await this.detect();
-    }
+  async refresh(): Promise<LiveState> {
+    const live = await this.detect();
     // Usually nothing changed; then skip the lock, since auto-refresh runs every few seconds.
     if (live.kind === 'known' && hashOf(live.login.credentialsRaw) !== this.declinedLive && (await this.differsFromSaved(live))) {
       try {
@@ -337,9 +337,11 @@ export class SwitchEngine {
   }
 
   /**
-   * After a switch without a reload, Claude conversations that were already
-   * open keep running, and can write their in-memory .claude.json, with the
-   * old oauthAccount, next to the new tokens. Puts the profile's back.
+   * Whether ~/.claude still holds the profile's tokens, say after a switch
+   * without a reload, or when the user picks the account that is already
+   * live. Claude elsewhere (a conversation opened before the switch, or a
+   * window with an account of its own) can have written another account's
+   * oauthAccount next to them: puts the profile's back, and only that.
    */
   async keepSwitch(profileId: string): Promise<'ok' | 'repaired' | 'mismatch' | 'none'> {
     const profile = this.store.get(profileId);
@@ -350,7 +352,7 @@ export class SwitchEngine {
     return this.withLock(async () => {
       const outcome = await this.checkLive(target);
       if (outcome === 'repaired') {
-        this.log.warn(`Put back oauthAccount for "${profile.alias}": a Claude conversation opened before the switch had rewritten it.`);
+        this.log.info(`Put back the account details of "${profile.alias}" next to its login: Claude elsewhere had written another account's.`);
       }
       return outcome;
     });
@@ -420,7 +422,7 @@ export class SwitchEngine {
         if (theirs && usage) {
           await this.keepUsage(theirs.id, usage);
         }
-        // A login folder, or a lent login, is the account's own login. ~/.claude's mix-ups are refresh()'s to repair.
+        // A login folder, or a lent login, is the account's own login. ~/.claude's is whoever's tokens are there.
         if (folderProfileId) {
           await this.flagForeign(profile, owner.emailAddress);
           return { updated: !!theirs && !!usage, signedInAs: owner.emailAddress };
@@ -438,8 +440,15 @@ export class SwitchEngine {
           await this.syncFolder(profile.id, raw);
         }
       }
-      // Claude Code's /login could still have changed the default account.
-      const unchanged = !account || sameAccount((await readSnapshot(this.paths)).account, account);
+      // Claude Code's /login could still have changed the default account. When Claude said whose login it used,
+      // that settles it; else the tokens there now must be known to be the account's, or the details be its own.
+      // Not the details alone: Claude in other windows rewrites them with their accounts' all the time.
+      let unchanged = !account || !!owner;
+      if (!unchanged) {
+        const now = await readSnapshot(this.paths);
+        const nowOwner = now.credentialsRaw === null ? undefined : await this.knownOwner(now.credentialsRaw);
+        unchanged = nowOwner !== undefined ? nowOwner === profile.identity : sameAccount(now.account, account ?? null);
+      }
       if (!usage || !unchanged) {
         return { updated: false };
       }
@@ -457,12 +466,20 @@ export class SwitchEngine {
 
   /**
    * Whether an account's saved login can be lent to a usage check: only while it
-   * is in use nowhere, since a Claude that refreshed it in a second place would
-   * sign the first out. Call under the lock: a window may have chosen the
-   * account since the caller looked.
+   * is in use nowhere Claude Switch can see, and while its access token still
+   * works for a while, so Claude uses it as it is. Refreshed in a borrowed
+   * copy, the login would stop working for any Claude still running on it out
+   * of Claude Switch's sight, such as one started while the account was the
+   * default. Call under the lock: a window may have chosen the account since
+   * the caller looked.
    */
   private async canLend(profileId: string, folders: LoginFolders): Promise<boolean> {
     if (folders.has(profileId)) {
+      return false;
+    }
+    const saved = await this.store.getLogin(profileId);
+    const expiry = saved ? accessTokenExpiry(saved.credentialsRaw) : undefined;
+    if (expiry === undefined || expiry - this.now() < LEND_MIN_VALID_MS) {
       return false;
     }
     const live = await this.classify(await this.readStable());
@@ -586,7 +603,10 @@ export class SwitchEngine {
         }
         return;
       }
-      if (theirs === undefined) {
+      // Not known yet: they wait for the account's next usage check. But not where they would be lost, in a
+      // switch or with a folder or lent login about to go: there, if Claude could not be asked, they are saved
+      // as before Claude Switch could ask, and a usage check flags them if they turn out to be another's.
+      if (theirs === undefined && !confirmIn) {
         this.unconfirmed.add(profile.id);
         return;
       }
@@ -759,69 +779,6 @@ export class SwitchEngine {
   }
 
   /**
-   * ~/.claude holds half of the default account's login next to half of another account's, and every window
-   * refuses to switch. Two ways that happens:
-   * - Claude in a window with its own account (a login folder, see windowAccounts.ts) uses the shared
-   *   ~/.claude.json, and writes its account details there. So does Claude signed in, in such a window, to an
-   *   account Claude Switch doesn't know.
-   * - A Claude that still runs on an account with a login folder of its own, but outside that folder, such as
-   *   one started while that account was the default, or `claude` run outside VS Code, refreshes its tokens
-   *   into ~/.claude.
-   * Puts the default account's half back: its details, when the tokens are known to be a saved account's that
-   * lives in ~/.claude and the details are another's; its tokens, when the tokens are of a saved account with
-   * a login folder and the details of a saved account without one. Any other mix-up stays for the user to see.
-   * Skips its turn while another window holds the lock.
-   */
-  private async repairMixedLogin(folders: LoginFolders): Promise<boolean> {
-    try {
-      return await this.withLock(async () => {
-        const live = await this.readStable();
-        const login = toSavedLogin(live);
-        if (!login) {
-          return false;
-        }
-        const detailsOf = this.store.findByAccount(login.account);
-        // Whose the tokens are: as known, else, from tokens that still name their organization, its only saved account.
-        const owner = await this.knownOwner(login.credentialsRaw);
-        const tokensOf =
-          owner !== undefined ? this.store.list().find((p) => p.identity === owner) : (await this.ownerOfTokens(login.credentialsRaw, detailsOf?.id ?? ''))?.profile;
-        if (!tokensOf || tokensOf.id === detailsOf?.id) {
-          return false;
-        }
-        const tokensMoved = folders.has(tokensOf.id);
-        const detailsMoved = !!detailsOf && folders.has(detailsOf.id);
-        if (!tokensMoved && (!detailsOf || detailsMoved)) {
-          const tokensLogin = await this.store.getLogin(tokensOf.id);
-          if (!tokensLogin) {
-            return false;
-          }
-          await this.applyVerified({ credentialsRaw: login.credentialsRaw, account: tokensLogin.account }, live);
-          this.log.info(
-            `Put back the account details of "${tokensOf.alias}" in .claude.json, which Claude on ${detailsOf ? `"${detailsOf.alias}"` : login.account.emailAddress} in another window had replaced with its own.`,
-          );
-          return true;
-        }
-        const saved = tokensMoved && detailsOf && !detailsMoved ? await this.store.getLogin(detailsOf.id) : undefined;
-        if (!detailsOf || !saved || !credentialsMatchAccount(saved.credentialsRaw, login.account)) {
-          return false;
-        }
-        // The stray tokens are kept nowhere else; a backup keeps them, as a switch does.
-        await this.store.pushBackup(live, { toProfileId: detailsOf.id });
-        await this.applyVerified({ credentialsRaw: saved.credentialsRaw, account: login.account }, live);
-        this.log.warn(
-          `Put back the login of "${detailsOf.alias}" in ~/.claude, where a Claude still running on "${tokensOf.alias}" had saved its own: one started while "${tokensOf.alias}" was the default account, or \`claude\` run outside VS Code. Close it, or it does this again when it next refreshes its login.`,
-        );
-        return true;
-      }, 0);
-    } catch (err) {
-      if (!(err instanceof LockBusyError)) {
-        this.log.warn(`Could not put back the default login in ~/.claude: ${errorMessage(err)}`);
-      }
-      return false;
-    }
-  }
-
-  /**
    * The saved account, other than `except`, whose tokens these are: the one they were saved into, else the
    * only one in their organization.
    */
@@ -870,15 +827,25 @@ export class SwitchEngine {
     }
   }
 
-  /** Whether the live login is still `target`'s; repairs it when only oauthAccount changed. Call under the lock. */
+  /**
+   * Whether the live login is still `target`'s, by its tokens. When only the
+   * account details next to them changed, puts the target's back: only those,
+   * never the tokens, which Claude may be refreshing. Call under the lock.
+   */
   private async checkLive(target: SavedLogin): Promise<'ok' | 'repaired' | 'mismatch'> {
     const live = await this.readStable();
+    const owner = live.credentialsRaw === null ? undefined : await this.knownOwner(live.credentialsRaw);
+    // The tokens are the target's: as known, else exactly the ones switched to.
+    const theirs = owner !== undefined ? owner === identityOf(target.account) : live.credentialsRaw === target.credentialsRaw;
     if (sameAccount(live.account, target.account)) {
+      if (live.credentialsRaw === null) {
+        return 'ok';
+      }
       // The right account details next to another account's tokens are a mix-up too.
-      return live.credentialsRaw === null || credentialsMatchAccount(live.credentialsRaw, target.account) ? 'ok' : 'mismatch';
+      return (owner !== undefined ? theirs : credentialsMatchAccount(live.credentialsRaw, target.account)) ? 'ok' : 'mismatch';
     }
-    if (live.credentialsRaw === target.credentialsRaw) {
-      await this.applyVerified(target, live);
+    if (theirs) {
+      await writeOauthAccount(this.paths, target.account);
       return 'repaired';
     }
     return 'mismatch';
@@ -968,9 +935,10 @@ export class SwitchEngine {
 
   /**
    * Saves the live login into its profile, since Claude refreshes tokens while
-   * it runs. Only tokens known to be the profile's own (see isTheirs): with
-   * confirm, unknown ones are confirmed with Claude's CLI at once, else they
-   * wait for the next usage check. strict (Re-capture) reports what it skips.
+   * it runs. Never tokens known to be another account's (see isTheirs).
+   * Unknown ones wait for the next usage check; with confirm (a switch,
+   * Re-capture), Claude's CLI is asked at once, and if it can't say, they are
+   * saved anyway rather than lost. strict (Re-capture) reports what it skips.
    */
   private async syncBack(live: Extract<LiveState, { kind: 'known' }>, options: { strict?: boolean; confirm?: boolean } = {}): Promise<void> {
     const { profile, login } = live;
@@ -979,15 +947,15 @@ export class SwitchEngine {
       return;
     }
     const theirs = await this.isTheirs(profile, saved, login.credentialsRaw, options.confirm ? path.dirname(this.paths.credentialsFile) : undefined);
-    if (theirs !== true) {
+    if (theirs === false) {
       if (options.strict) {
-        throw new Error(theirs === false ? MISMATCH_MESSAGE : "Claude Switch could not confirm with Claude whose login ~/.claude holds. Try again in a moment.");
+        throw new Error(MISMATCH_MESSAGE);
       }
-      if (theirs === false) {
-        this.log.warn(`Not saving the live login for "${profile.alias}": its tokens are another account's.`);
-      } else {
-        this.unconfirmed.add(profile.id);
-      }
+      this.log.warn(`Not saving the live login for "${profile.alias}": its tokens are another account's.`);
+      return;
+    }
+    if (theirs === undefined && !options.confirm) {
+      this.unconfirmed.add(profile.id);
       return;
     }
     // Claude may have refreshed them while it was asked.
@@ -1023,25 +991,41 @@ export class SwitchEngine {
   }
 
   /**
-   * Matches a login to a profile. The tokens decide whose login it is: the
-   * account details next to them can be another Claude's, written into the
-   * shared ~/.claude.json. Details that disagree with whose the tokens are
-   * known to be are a mix-up.
+   * Matches a login to a profile. The tokens decide whose login it is. The
+   * account details next to them are in the shared ~/.claude.json, which Claude
+   * in every window, on whatever account, rewrites with its own: when the
+   * tokens are known to be a saved account's, the login is that account's,
+   * with its saved details, whatever the file says. Only unknown tokens go by
+   * the details; a mix-up is reported only when nothing tells whose they are.
    */
   private async classify(snapshot: LoginSnapshot): Promise<LiveState> {
     const login = toSavedLogin(snapshot);
     if (!login) {
       return { kind: 'signed-out' };
     }
-    if (!credentialsMatchAccount(login.credentialsRaw, login.account)) {
-      return { kind: 'error', message: MISMATCH_MESSAGE };
+    let owner = await this.knownOwner(login.credentialsRaw);
+    // Tokens from older Claude Code versions name their organization: its only saved account, if it has one.
+    if (owner === undefined && !credentialsMatchAccount(login.credentialsRaw, login.account)) {
+      owner = (await this.ownerOfTokens(login.credentialsRaw, ''))?.profile.identity;
+      if (owner === undefined) {
+        return { kind: 'error', message: MISMATCH_MESSAGE };
+      }
     }
-    const owner = await this.knownOwner(login.credentialsRaw);
-    if (owner !== undefined && owner !== identityOf(login.account)) {
-      return { kind: 'error', message: MISMATCH_MESSAGE };
+    if (owner === undefined || owner === identityOf(login.account)) {
+      const profile = this.store.findByAccount(login.account);
+      return profile ? { kind: 'known', login, profile } : { kind: 'unknown', login };
     }
-    const profile = this.store.findByAccount(login.account);
-    return profile ? { kind: 'known', login, profile } : { kind: 'unknown', login };
+    const profile = this.store.list().find((p) => p.identity === owner);
+    const saved = profile && (await this.store.getLogin(profile.id));
+    if (!profile || !saved) {
+      // Tokens Claude said are an account's that Claude Switch doesn't save, next to another's details.
+      const email = this.store.tokenOwner(tokenKey(login.credentialsRaw) ?? '')?.email;
+      const message = email
+        ? `Claude here is signed in as ${email}, which isn't one of your saved accounts, though Claude Code's account details say ${login.account.emailAddress}. Sign in again, or add ${email} with Add Account.`
+        : MISMATCH_MESSAGE;
+      return { kind: 'error', message };
+    }
+    return { kind: 'known', login: { credentialsRaw: login.credentialsRaw, account: saved.account }, profile };
   }
 
   /** Reads until two reads agree, so a half-finished sign-in is never captured. */

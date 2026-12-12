@@ -67,12 +67,13 @@ type SwitchMode = 'newConversation' | 'instant' | 'restartExtensions' | 'reloadW
 
 /**
  * How often to check usage while Claude is idle; after Claude replies, checks
- * come sooner (see usageCheckDue). 0 means no checks at all. Each check starts
- * the Claude CLI for a few seconds, so not more often than every 10 seconds.
+ * come sooner (see usageCheckDue). 0 means no checks at all. Not more often
+ * than every minute: Claude Code itself reuses usage numbers for a minute,
+ * and asked more often, Anthropic refuses now and then.
  */
 function usageCheckSeconds(): number {
   const seconds = vscode.workspace.getConfiguration('claudeSwitch').get<number>('usageCheckSeconds', 60);
-  return Number.isFinite(seconds) && seconds > 0 ? Math.max(10, seconds) : 0;
+  return Number.isFinite(seconds) && seconds > 0 ? Math.max(60, seconds) : 0;
 }
 
 /**
@@ -242,7 +243,7 @@ export class SwitchController implements vscode.Disposable {
 
   private async runRefresh(): Promise<LiveState> {
     try {
-      this.live = await this.engine.refresh(this.window.enabled ? this.window.folders : undefined);
+      this.live = await this.engine.refresh();
     } catch (err) {
       this.live = { kind: 'error', message: errorMessage(err) };
     }
@@ -788,6 +789,11 @@ export class SwitchController implements vscode.Disposable {
     }
     const othersChose = [...this.store.chosenAccounts()].some((id) => id !== profile.id);
     if (live.kind === 'known' && live.profile.id === profile.id && !othersChose) {
+      // Its tokens are there; Claude elsewhere may have written another account's details next to them.
+      // Asked for, so put those back now: only the details, never the tokens Claude may be refreshing.
+      await this.engine.keepSwitch(profile.id).catch((err: unknown) => {
+        this.log.warn(`Could not check the account details next to "${profile.alias}"'s login: ${errorMessage(err)}`);
+      });
       void this.view.notify('info', `"${profile.alias}" is already the active Claude account.`);
       return;
     }

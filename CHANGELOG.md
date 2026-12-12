@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.15.3
+
+- **Fixed: Claude asking you to sign in again.** Whenever Claude's login files looked mixed up, Claude Switch rewrote them in `~/.claude` in the background. This often happened when Claude in a window with its own account wrote that account's details there. If Claude was refreshing the login at that moment, the tokens written back were ones Anthropic had just retired, and Claude signed out. Now Claude Switch writes to `~/.claude` only when you switch. It goes by the tokens there to tell which account Claude uses, whatever account details lie next to them. Picking the account that is already active puts its details back, and only those.
+- Fixed: since 0.15.1, a switch could leave behind the newest tokens of the account it switched away from when Claude's CLI couldn't confirm whose they were. That account then needed a new sign-in. A switch now saves them unless they are known to be another account's.
+- Fixed: a usage card could show numbers that didn't match what Claude said, for example 47% while Claude said the 5-hour limit was reached. Usage checks ran every few seconds after Claude replied, and Anthropic refuses requests that come that often, so the numbers stopped updating. Each account is now checked at most once a minute, and within a minute after Claude replies. Claude Code itself reuses usage numbers for a minute. `claudeSwitch.usageCheckSeconds` below 60 now counts as 60.
+- A usage check of an account that no window uses now borrows its saved login only while the access token is good for 15 more minutes, so Claude never refreshes it outside its usual place. After that, that account's numbers wait until a window uses it.
+- When Claude said a login belongs to an account you haven't saved, the error now names that account and suggests signing in again or adding it, instead of "Claude's tokens and account info don't match".
+
 ## 0.15.2
 
 - **Keep an account as the one it is really signed in to.** When a sign-in, say after a login expired, picked another account in the browser, the account's card says **Wrong account**, "Signed in as …". Besides **Sign in again**, it now offers **Keep as …**: Claude is asked whose the login is, and the saved account becomes that one, under the same name and colour.

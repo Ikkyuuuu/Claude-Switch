@@ -103,7 +103,8 @@ suite('usageCheckDue', () => {
   });
 
   test('checks shortly after a reply finishes', () => {
-    const replied = { ...base, activitySince: 20_000, lastActivity: 21_000 };
+    // An account checked a while ago, and only after replies.
+    const replied = { ...base, lastCheck: -minute, intervalMs: Number.POSITIVE_INFINITY, activitySince: 20_000, lastActivity: 21_000 };
     assert.equal(usageCheckDue({ ...replied, now: 21_000 + ACTIVITY_QUIET_MS - 1 }), false, 'still replying');
     assert.equal(usageCheckDue({ ...replied, now: 21_000 + ACTIVITY_QUIET_MS }), true);
   });

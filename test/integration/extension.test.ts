@@ -171,7 +171,7 @@ suite('Claude Switch in VS Code', () => {
     assert.match(api.statusText(), /\$\(account\) Work/);
   });
 
-  test("puts back the default account's details that this window's Claude wrote into ~/.claude.json", async () => {
+  test("goes by the tokens when this window's Claude writes its account's details into ~/.claude.json, and leaves the files alone", async () => {
     const { work, personal } = profiles();
     const workLogin = await api.store.getLogin(work.id);
     assert.ok(workLogin);
@@ -181,11 +181,11 @@ suite('Claude Switch in VS Code', () => {
     try {
       // Claude in this window, which uses Personal, wrote Personal's details into the shared ~/.claude.json,
       // next to Work's tokens.
-      await writeLive(api.paths, { credentialsRaw: workLogin.credentialsRaw, account: fakeLogin('Personal').account });
+      const written = { credentialsRaw: workLogin.credentialsRaw, account: fakeLogin('Personal').account };
+      await writeLive(api.paths, written);
       await api.controller.refresh();
-      const live = await readSnapshot(api.paths);
-      assert.equal(live.credentialsRaw, workLogin.credentialsRaw, "Work's tokens are left alone");
-      assert.equal(live.account?.emailAddress, workLogin.account.emailAddress, "Work's details are back");
+      // Writing them back would race Claude, which rewrites .claude.json and refreshes the tokens.
+      assert.deepEqual(await readSnapshot(api.paths), written, 'nothing written');
       assert.match(api.statusText(), /\$\(account\) Personal/, 'this window still uses Personal');
       assert.equal(api.view.state.windowNote, 'Other windows use Work unless you switch them.');
       assert.ok(!api.view.currentNotices.some((n) => n.level === 'error' && !earlier.has(n.id)), 'no error to dismiss');
@@ -196,7 +196,7 @@ suite('Claude Switch in VS Code', () => {
     assert.match(api.statusText(), /\$\(account\) Work/);
   });
 
-  test('switches every window with Switch All Windows, and repairs write-backs', async () => {
+  test('switches every window with Switch All Windows, and tells when an older conversation switches it back', async () => {
     const { work, personal } = profiles();
     const workLogin = await api.store.getLogin(work.id);
     const personalLogin = await api.store.getLogin(personal.id);
@@ -218,12 +218,12 @@ suite('Claude Switch in VS Code', () => {
     assert.equal(api.view.state.hasBackup, true);
 
     // A conversation opened before the switch rewrites .claude.json with its old
-    // oauthAccount: put back quietly.
+    // oauthAccount: the tokens are still Personal's, so nothing changed.
     await writeLive(api.paths, { credentialsRaw: personalLogin.credentialsRaw, account: workLogin.account });
     await api.controller.refresh();
-    await waitFor(async () => ((await readSnapshot(api.paths)).account?.emailAddress === personalLogin.account.emailAddress ? true : undefined));
-    await waitFor(async () => (/\$\(account\) Personal/.test(api.statusText()) ? true : undefined));
-    assert.ok(!api.view.currentNotices.some((n) => n.level === 'warning'), 'no warning for a repair');
+    assert.match(api.statusText(), /\$\(account\) Personal/);
+    assert.equal((await readSnapshot(api.paths)).credentialsRaw, personalLogin.credentialsRaw);
+    assert.ok(!api.view.currentNotices.some((n) => n.level === 'warning'), 'no warning');
 
     // It refreshes its token and writes the whole old login back: only the user can fix that.
     await writeLive(api.paths, workLogin);
@@ -323,10 +323,8 @@ suite('Claude Switch in VS Code', () => {
     } finally {
       api.controller.askUsage = askUsage;
     }
-    // Signing in to it again puts it right.
-    const login = await api.store.getLogin(personal.id);
-    assert.ok(login);
-    await api.store.updateLogin(personal.id, login);
+    // Signing in to it again puts it right, with a new login: Claude said the old one is other@example.test's.
+    await api.engine.adoptLogin(personal.id, fakeLogin('Personal', { version: 2 }), api.window.folders);
     await api.controller.refresh();
     assert.equal(api.view.state.others.find((card) => card.id === personal.id)?.signedInAs, undefined);
   });
@@ -391,6 +389,9 @@ suite('Claude Switch in VS Code', () => {
     const focused = api.controller.windowFocused;
     api.controller.windowFocused = () => true;
     usageReply = { five_hour: { utilization: 55 }, seven_day: { utilization: 22 } };
+    // Personal was last checked over a minute ago: sooner, Claude Code would answer with the numbers it already had.
+    (api.controller as unknown as { lastChecked: Map<string, number> }).lastChecked.set(personal.id, Date.now() - 2 * 60_000);
+    await api.store.setDetails(personal.id, { usage: { fetchedAt: Date.now() - 2 * 60_000 } });
     const before = usageAsks.length;
     try {
       // Claude replies in that window.
@@ -464,7 +465,8 @@ suite('Claude Switch in VS Code', () => {
     try {
       await writeLive(api.paths, { credentialsRaw: fakeLogin('Work').credentialsRaw, account: fakeLogin('Personal').account });
       await api.controller.refresh();
-      await waitFor(async () => (api.view.currentNotices.some((n) => n.level === 'warning' && n.text.includes('was overwritten')) ? true : undefined));
+      // Work's refresh token: Work's login, whatever the details next to it say.
+      await waitFor(async () => (api.view.currentNotices.some((n) => n.level === 'warning' && n.text.includes('changed back to "Work"')) ? true : undefined));
       const after = refreshes;
       await new Promise((resolve) => setTimeout(resolve, 2500));
       assert.ok(refreshes - after <= 1, `refreshed ${refreshes - after} more times`);
@@ -473,15 +475,18 @@ suite('Claude Switch in VS Code', () => {
       await config.update('autoRefreshSeconds', undefined, vscode.ConfigurationTarget.Global);
     }
 
+    // Work's tokens are live already: picking Work puts its details back next to them, and only those.
+    const tokens = (await readSnapshot(api.paths)).credentialsRaw;
     await api.controller.switchAccount({ profileId: work.id, allWindows: true });
     assert.match(api.statusText(), /\$\(account\) Work/);
+    assert.deepEqual(await readSnapshot(api.paths), { credentialsRaw: tokens, account: fakeLogin('Work').account });
   });
 
   test('records what happened in the activity log shown in the tab', async () => {
     const messages = api.log.entries.map((e) => e.message);
     assert.ok(messages.includes('Switched this window to "Personal".'), messages.join('\n'));
     assert.ok(messages.includes('Switched to "Personal".'));
-    assert.ok(messages.includes('Switched to "Work".'));
+    assert.ok(messages.some((m) => m.startsWith('Put back the account details of "Work"')), 'the details put back are logged');
     assert.ok(
       messages.some((m) => m.includes('changed back to "Work"')),
       'the write-back is logged',

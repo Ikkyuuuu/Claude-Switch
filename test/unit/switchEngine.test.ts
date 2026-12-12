@@ -220,10 +220,14 @@ suite('SwitchEngine', () => {
     assert.equal((await store.getLogin(personal.id))?.credentialsRaw, refreshedB.credentialsRaw);
   });
 
-  test('does not save tokens whose organization disagrees with the account', async () => {
+  test("never saves tokens as the account whose details lie next to them, when their organization says they aren't", async () => {
     await writeLive(paths, { credentialsRaw: loginB.credentialsRaw, account: loginA.account });
     const live = await engine.refresh();
-    assert.equal(live.kind, 'error');
+    assert.equal(live.kind === 'known' && live.profile.id, personal.id, "Personal's tokens");
+    assert.equal((await store.getLogin(work.id))?.credentialsRaw, loginA.credentialsRaw);
+
+    await writeLive(paths, { credentialsRaw: fakeLogin('Stranger').credentialsRaw, account: loginA.account });
+    assert.equal((await engine.refresh()).kind, 'error', 'nobody saved');
     assert.equal((await store.getLogin(work.id))?.credentialsRaw, loginA.credentialsRaw);
   });
 
@@ -389,7 +393,7 @@ suite('SwitchEngine', () => {
     assert.deepEqual(await folders.list(), [personal.id]);
 
     // While the default login can't be read, nothing changes.
-    await writeLive(paths, { credentialsRaw: loginB.credentialsRaw, account: loginA.account });
+    await writeLive(paths, { credentialsRaw: fakeLogin('Stranger').credentialsRaw, account: loginA.account });
     await assert.rejects(engine.reconcileFolders(folders, undefined, new Set([work.id, personal.id])), /don't match/);
     assert.deepEqual(await folders.list(), [personal.id]);
   });
@@ -435,65 +439,44 @@ suite('SwitchEngine', () => {
     assert.deepEqual(live.account, stranger.account);
   });
 
-  test("puts back the default account's details that a window with its own account wrote into .claude.json", async () => {
-    const folders = new LoginFolders(path.join(home, 'storage', 'logins'));
-    // A window uses Personal through its own login folder; Work is the default account.
-    await engine.reconcileFolders(folders, work.id, new Set([personal.id]));
-    // Claude in that window wrote Personal's details into the shared .claude.json, next to Work's tokens.
-    await writeLive(paths, { credentialsRaw: loginA.credentialsRaw, account: loginB.account });
-    assert.equal((await engine.detect()).kind, 'error');
-
-    const live = await engine.refresh(folders);
+  test("tells the default account by its tokens, whatever details Claude in another window wrote next to them, and never writes", async () => {
+    // Claude in a window on Personal wrote Personal's details into the shared .claude.json, next to Work's tokens.
+    const written = { credentialsRaw: loginA.credentialsRaw, account: loginB.account };
+    await writeLive(paths, written);
+    const live = await engine.refresh();
     assert.equal(live.kind === 'known' && live.profile.id, work.id);
-    assert.deepEqual(await readSnapshot(paths), loginA, "Work's details are back, and its tokens untouched");
-    const config = JSON.parse((await readFiles(paths)).config);
-    assert.deepEqual({ ...config, oauthAccount: undefined }, { ...OTHER_CONFIG, oauthAccount: undefined }, 'every other key is kept');
+    assert.deepEqual(live.kind === 'known' && live.login.account, loginA.account, "with Work's own details");
+    assert.deepEqual(await readSnapshot(paths), written, 'the files untouched: Claude may be refreshing the login there');
+    assert.deepEqual((await store.getLogin(work.id))?.account, loginA.account, "Personal's details are not saved as Work's");
 
-    // Also once Claude has refreshed Work's tokens: they are still the only saved ones of Work's organization.
+    // Also next to the details of an account Claude Switch doesn't save, and once Claude refreshed Work's tokens:
+    // tokens of older Claude Code versions name their organization, Work's alone.
     const refreshed = fakeLogin('A', { version: 3 });
-    await writeLive(paths, { credentialsRaw: refreshed.credentialsRaw, account: loginB.account });
-    assert.equal((await engine.refresh(folders)).kind, 'known');
-    assert.deepEqual((await readSnapshot(paths)).account, loginA.account);
+    await writeLive(paths, { credentialsRaw: refreshed.credentialsRaw, account: fakeAccount('Stranger') });
+    const again = await engine.refresh();
+    assert.equal(again.kind === 'known' && again.profile.id, work.id);
   });
 
-  test("puts back the default account's tokens that a Claude on another account saved into ~/.claude", async () => {
+  test("takes ~/.claude for the account its tokens are, when another Claude wrote them there", async () => {
     const folders = new LoginFolders(path.join(home, 'storage', 'logins'));
     // Work is the default account; Personal lives in a login folder of its own.
     await engine.reconcileFolders(folders, work.id, new Set([personal.id]));
-    // A Claude still running on Personal outside its folder refreshed its login into ~/.claude.
-    const stray = { credentialsRaw: fakeLogin('B', { version: 4 }).credentialsRaw, account: loginA.account };
+    // A Claude still running on Personal outside its folder saved Personal's login into ~/.claude, next to Work's details.
+    const stray = { credentialsRaw: loginB.credentialsRaw, account: loginA.account };
     await writeLive(paths, stray);
 
-    const live = await engine.refresh(folders);
-    assert.equal(live.kind === 'known' && live.profile.id, work.id);
-    assert.deepEqual(await readSnapshot(paths), loginA, "Work's own login is back");
-    assert.deepEqual(await store.getBackup(store.listBackups()[0].slot), stray, 'the stray tokens are kept in a backup');
-    assert.equal((await store.getLogin(personal.id))?.credentialsRaw, loginB.credentialsRaw, "and not saved into Personal's account");
-    assert.equal(await folders.read(personal.id), loginB.credentialsRaw, "Personal's folder is left alone");
+    const live = await engine.refresh();
+    assert.equal(live.kind === 'known' && live.profile.id, personal.id, 'Claude there now runs as Personal, and the tab says so');
+    assert.deepEqual(await readSnapshot(paths), stray, 'nothing written back over a login Claude may be refreshing');
+    assert.equal((await store.getLogin(work.id))?.credentialsRaw, loginA.credentialsRaw, "Work's saved login stays its own");
   });
 
-  test('leaves a mix-up of the login files it cannot explain for the user to see', async () => {
-    const folders = new LoginFolders(path.join(home, 'storage', 'logins'));
-    // No window uses Personal, so its details did not come from one: an old login was written back.
-    const writtenBack = { credentialsRaw: loginA.credentialsRaw, account: loginB.account };
-    await writeLive(paths, writtenBack);
-    assert.equal((await engine.refresh(folders)).kind, 'error');
-    assert.deepEqual(await readSnapshot(paths), writtenBack);
-
-    // A window uses Personal, but the tokens next to its details are no saved account's.
-    await writeLive(paths, loginA);
-    await engine.reconcileFolders(folders, work.id, new Set([personal.id]));
+  test('leaves a mix-up of the login files that nothing explains for the user to see, untouched', async () => {
+    // Tokens of no saved account next to Personal's details.
     const stranger = { credentialsRaw: fakeLogin('Stranger').credentialsRaw, account: loginB.account };
     await writeLive(paths, stranger);
-    assert.equal((await engine.refresh(folders)).kind, 'error');
+    assert.equal((await engine.refresh()).kind, 'error');
     assert.deepEqual(await readSnapshot(paths), stranger);
-
-    // Both halves belong to accounts with a login folder: neither can be told to be the stray one.
-    await folders.write(work.id, loginA.credentialsRaw);
-    const both = { credentialsRaw: fakeLogin('B', { version: 4 }).credentialsRaw, account: loginA.account };
-    await writeLive(paths, both);
-    assert.equal((await engine.refresh(folders)).kind, 'error');
-    assert.deepEqual(await readSnapshot(paths), both);
   });
 
   test("saves tokens refreshed in a login folder only once confirmed the account's own, and newer", async () => {
@@ -599,23 +582,23 @@ suite('SwitchEngine', () => {
     assert.equal(store.get(work.id)?.usage, undefined, "not Work's numbers");
     assert.equal(store.get(personal.id)?.usage?.session?.percent, 100, "Personal's");
     assert.equal(store.get(work.id)?.signedInAs, undefined, "a mix-up in ~/.claude, not Work's own login");
-    // Now known: ~/.claude is mixed up, so Personal's tokens are never saved as Work's.
-    assert.equal((await engine.detect()).kind, 'error');
-    await engine.refresh();
+    // Now known: Claude there runs as Personal, so Personal's tokens are never saved as Work's.
+    const live = await engine.refresh();
+    assert.equal(live.kind === 'known' && live.profile.id, personal.id);
     assert.equal((await store.getLogin(work.id))?.credentialsRaw, loginA.credentialsRaw);
   });
 
-  test("puts back the default account's details that Claude on an account Claude Switch doesn't know wrote into .claude.json", async () => {
-    const folders = new LoginFolders(path.join(home, 'storage', 'logins'));
+  test("tells the default account by its saved tokens next to details Claude on an account Claude Switch doesn't know wrote", async () => {
     // Work's own login, in the newer format, next to the details of an account that isn't saved.
     const workLogin = { credentialsRaw: withoutOrganization(loginA.credentialsRaw), account: loginA.account };
     await store.updateLogin(work.id, workLogin);
-    await writeLive(paths, { credentialsRaw: workLogin.credentialsRaw, account: fakeAccount('Stranger') });
-    assert.equal((await engine.detect()).kind, 'error', 'the tokens are known to be Work’s');
+    const written = { credentialsRaw: workLogin.credentialsRaw, account: fakeAccount('Stranger') };
+    await writeLive(paths, written);
 
-    const live = await engine.refresh(folders);
+    const live = await engine.refresh();
     assert.equal(live.kind === 'known' && live.profile.id, work.id);
-    assert.deepEqual(await readSnapshot(paths), workLogin);
+    assert.deepEqual(live.kind === 'known' && live.login.account, loginA.account);
+    assert.deepEqual(await readSnapshot(paths), written, 'left as Claude wrote them');
   });
 
   test("a switch confirms whose the live login is before saving it, and never saves another account's as its own", async () => {
@@ -624,6 +607,38 @@ suite('SwitchEngine', () => {
     await engine.switchTo(personal.id);
     assert.equal((await store.getLogin(work.id))?.credentialsRaw, loginA.credentialsRaw, "Work's saved login stays its own");
     assert.equal((await store.getBackup(store.listBackups()[0].slot))?.credentialsRaw, stray, 'a backup keeps it');
+  });
+
+  test("never lends a usage check a saved login whose access token is about to run out", async () => {
+    const folders = new LoginFolders(path.join(home, 'storage', 'logins'));
+    const dir = path.join(home, 'storage', 'usage', personal.id);
+    // Claude would refresh it there, and the refresh token Claude Code holds elsewhere for it would stop working.
+    await store.updateLogin(personal.id, fakeLogin('B', { expiresAt: now + 10 * 60_000 }));
+    let asked = false;
+    const result = await engine.checkUsage(
+      async () => {
+        asked = true;
+        return { utilization: undefined };
+      },
+      personal.id,
+      { folders, lendTo: dir },
+    );
+    assert.equal(result.updated, false);
+    assert.equal(asked, false);
+    await assert.rejects(fs.access(path.join(dir, '.credentials.json')), 'nothing lent');
+  });
+
+  test("a switch saves the newest tokens of the account it leaves, even when Claude's CLI can't say whose they are", async () => {
+    const lockFile = path.join(home, 'storage', 'switch.lock');
+    engine = new SwitchEngine(paths, store, silentLogger, { lockFile, settleMs: 1, now: () => now });
+    // Claude refreshed Work's login in ~/.claude, in the newer format that names no organization.
+    const refreshed = { credentialsRaw: withoutOrganization(fakeLogin('A', { version: 4 }).credentialsRaw), account: loginA.account };
+    await writeLive(paths, refreshed);
+    await engine.refresh();
+    assert.equal((await store.getLogin(work.id))?.credentialsRaw, loginA.credentialsRaw, 'not saved in the background, unconfirmed');
+
+    await engine.switchTo(personal.id);
+    assert.equal((await store.getLogin(work.id))?.credentialsRaw, refreshed.credentialsRaw, 'the old ones stopped working when Claude refreshed');
   });
 
   test("keeps a usage check's numbers with the account whose login folder Claude used", async () => {
